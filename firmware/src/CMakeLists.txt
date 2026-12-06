@@ -79,6 +79,13 @@ else()
   message(FATAL_ERROR "ERROR: Board is not supported")
 endif()
 
+# Wing Hand hub firmware (two gloves -> PPM). Build with: west build ... -- -DHT_HUB=y
+# Without HT_HUB nothing below changes, so glove/standard builds are unaffected.
+if(DEFINED HT_HUB)
+  message(STATUS "  Building the Wing Hand HUB firmware")
+  list(APPEND EXTRA_CONF_FILE zephyr/hub.conf)
+endif()
+
 # Set the output filename in release mode
 string(TOLOWER "${CMAKE_BUILD_TYPE}" build_type)
 if(NOT build_type STREQUAL "debug")
@@ -86,6 +93,9 @@ if(NOT build_type STREQUAL "debug")
   set(output_name "${BOARD}")
   if(NOT BOARD_HW_REV STREQUAL "")
     set(output_name "${output_name}_rev${BOARD_HW_REV}")
+  endif()
+  if(DEFINED HT_HUB)
+    set(output_name "${output_name}_HUB")
   endif()
   string(REPLACE "." "_" output_name "${output_name}-${GIT_TAG}-${GIT_REV}")
   string(REPLACE "/" "_" output_name "${output_name}")
@@ -117,6 +127,11 @@ endif()
 # Arduino Nano Sense Rev 2
 if(DEFINED BOARD_REV2)
   target_compile_definitions(app PUBLIC BOARD_REV2=1)
+endif()
+
+# Wing Hand hub
+if(DEFINED HT_HUB)
+  target_compile_definitions(app PUBLIC HT_HUB=1)
 endif()
 
 target_compile_definitions(app PUBLIC FW_GIT_REV=${GIT_REV})

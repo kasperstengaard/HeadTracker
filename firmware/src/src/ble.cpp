@@ -88,9 +88,15 @@ void bt_Thread()
     }
 
     // Check if bluetooth mode has changed
-    if(curmode != trkset.getBtMode()) {
+#if defined(HT_HUB)
+    // Wing Hand hub firmware: always receive from the two gloves, whatever the GUI setting
+    btmodet wantedmode = BTPARARMT;
+#else
+    btmodet wantedmode = (btmodet)trkset.getBtMode();
+#endif
+    if(curmode != wantedmode) {
       btPeriod = BT_PERIOD;
-      BTSetMode((btmodet)trkset.getBtMode());
+      BTSetMode(wantedmode);
     }
 
     usduration = micros64();
@@ -205,6 +211,10 @@ bool BTGetConnected()
 
 uint16_t BTGetChannel(int chno)
 {
+#if defined(HT_HUB)
+  // Hub: always hand out the merged glove channels (failsafe values until gloves connect)
+  return BTRmtGetChannel(chno);
+#endif
   switch (curmode) {
     case BTPARAHEAD:
       return BTHeadGetChannel(chno);

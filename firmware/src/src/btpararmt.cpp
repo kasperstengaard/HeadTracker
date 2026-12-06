@@ -34,7 +34,8 @@
 
 LOG_MODULE_REGISTER(btpararmt);
 
-#if defined(CONFIG_BT)
+// The Wing Hand hub build (HT_HUB) uses btparahub.cpp instead of this file
+#if defined(CONFIG_BT) && !defined(HT_HUB)
 
 static uint16_t chan_vals[TrackerSettings::BT_CHANNELS];
 uint16_t chanoverrides = 0xFFFF;  // Default to all enabled
@@ -644,7 +645,7 @@ void BTRmtExecute()
   }
 }
 
-#else
+#elif !defined(HT_HUB)
 
 void BTRmtSendButtonPress(bool longpress){}
 

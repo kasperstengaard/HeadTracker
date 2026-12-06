@@ -1,0 +1,551 @@
+/*
+ * Wing Hand hub - receives from TWO HeadTracker gloves at once and merges them.
+ *
+ * Only compiled into the hub firmware (west build ... -- -DHT_HUB=y). In that build it replaces
+ * the stock single-board "Receive" mode (btpararmt.cpp) and provides the same BTRmt* functions,
+ * so the rest of HeadTracker (channel calculation, PPM output, GUI) works unchanged.
+ *
+ * - Connects only to the two glove addresses in hub_config.h (LEFT / RIGHT), never to others.
+ * - Keeps scanning until both gloves are connected; reconnects a glove after it restarts.
+ * - Each glove has its own decoder, so packets from the two gloves can never mix.
+ * - Failsafe: a glove that has sent no valid packet for HUB_GLOVE_TIMEOUT_MS is treated as
+ *   lost and its channels go to their failsafe values (throttle -> motor off).
+ * - RGB LED: off = no glove, blinking blue = one glove, solid blue = both gloves.
+ *
+ * Based on btpararmt.cpp by Cliff Blackburn. GPL v3, see the original file header.
+ */
+
+#if defined(CONFIG_BT) && defined(HT_HUB)
+
+#include <strings.h>
+#include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/gatt.h>
+#include <zephyr/bluetooth/hci.h>
+#include <zephyr/bluetooth/uuid.h>
+#include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/net/buf.h>
+#include <zephyr/sys/byteorder.h>
+
+#include "btpararmt.h"
+#include "hub_config.h"
+#include "io.h"
+#include "opentxbt.h"
+#include "PPMOut.h"
+#include "soc_flash.h"
+#include "trackersettings.h"
+
+LOG_MODULE_REGISTER(btparahub);
+
+// ---- Compile-time checks of the table in hub_config.h ----------------------------------------
+// (C++11: constexpr functions must be a single return statement, hence the recursion)
+constexpr bool hubRowValid(const HubMapEntry &e)
+{
+  return e.glove < HUB_GLOVE_COUNT && e.src_ch >= 1 && e.src_ch <= TrackerSettings::BT_CHANNELS &&
+         e.out_ch >= 1 && e.out_ch <= TrackerSettings::BT_CHANNELS && e.failsafe_us >= 900 &&
+         e.failsafe_us <= 2100;
+}
+constexpr bool hubMapValid(size_t i = 0)
+{
+  return i >= sizeof(HUB_MAP) / sizeof(HUB_MAP[0]) ? true
+                                                   : hubRowValid(HUB_MAP[i]) && hubMapValid(i + 1);
+}
+static_assert(hubMapValid(), "hub_config.h: HUB_MAP has an invalid glove, channel or failsafe value");
+static_assert(HUB_GLOVE_TIMEOUT_MS >= 50 && HUB_GLOVE_TIMEOUT_MS <= 1000,
+              "hub_config.h: HUB_GLOVE_TIMEOUT_MS out of range");
+
+// ---- Per-glove state --------------------------------------------------------------------------
+struct GloveSlot {
+  const char *name;
+  const char *cfgaddr;
+
+  struct bt_conn *conn;
+  struct bt_gatt_discover_params disc;
+  struct bt_gatt_subscribe_params sub;
+  struct bt_uuid_16 discuuid;
+  uint8_t discstage;
+
+  // FrSky trainer frame decoder state (one per glove)
+  uint8_t buf[BLUETOOTH_LINE_LENGTH + 1];
+  uint8_t bufidx;
+  uint8_t state;
+
+  // Latest decoded channels (us) and when they arrived
+  volatile uint16_t ch[TrackerSettings::BT_CHANNELS];
+  volatile uint32_t lastrxms;
+  volatile bool hasdata;
+};
+
+static GloveSlot slots[HUB_GLOVE_COUNT] = {
+    {"LEFT", HUB_LEFT_GLOVE_ADDR},    // index HUB_LEFT
+    {"RIGHT", HUB_RIGHT_GLOVE_ADDR},  // index HUB_RIGHT
+};
+
+static bool armed[ARRAY_SIZE(HUB_MAP)];  // Throttle re-arm state per table row
+static volatile bool isscanning = false;
+static volatile bool isconnecting = false;
+static char _address[18] = "00:00:00:00:00:00";
+
+static struct bt_le_scan_param scnparams = {
+    .type = BT_LE_SCAN_TYPE_ACTIVE,
+    .options = BT_LE_SCAN_OPT_NONE,
+    .interval = BT_GAP_SCAN_FAST_INTERVAL,
+    .window = BT_GAP_SCAN_FAST_WINDOW,
+};
+
+// 7.5 ms connection interval, no latency, 1 s link timeout (same as stock Receive mode)
+static struct bt_le_conn_param *hubconparms =
+    BT_LE_CONN_PARAM(BT_MIN_CONN_INTER_MASTER, BT_MAX_CONN_INTER_MASTER, 0, BT_CONN_LOST_TIME);
+
+static void start_scan_if_needed();
+
+static GloveSlot *slotForConn(struct bt_conn *conn)
+{
+  for (auto &s : slots)
+    if (s.conn && s.conn == conn) return &s;
+  return nullptr;
+}
+
+static bool gloveLive(const GloveSlot &s, uint32_t now)
+{
+  return s.conn != nullptr && s.hasdata && (now - s.lastrxms) <= HUB_GLOVE_TIMEOUT_MS;
+}
+
+// ---- Trainer frame decoder (same format as opentxbt.cpp, but one state per glove) -------------
+static constexpr uint8_t START_STOP = 0x7E;
+static constexpr uint8_t BYTE_STUFF = 0x7D;
+static constexpr uint8_t STUFF_MASK = 0x20;
+
+static void slotAppendByte(GloveSlot &s, uint8_t data)
+{
+  if (s.bufidx < BLUETOOTH_LINE_LENGTH) {
+    s.buf[s.bufidx++] = data;
+    if (data == '\n') s.bufidx = 0;
+  }
+}
+
+static void slotFrameReceived(GloveSlot &s)
+{
+  const uint8_t *b = s.buf;
+  for (uint8_t channel = 0, i = 1; channel < TrackerSettings::BT_CHANNELS; channel += 2, i += 3) {
+    uint16_t v0 = b[i] + ((b[i + 1] & 0xf0) << 4);
+    uint16_t v1 = ((b[i + 1] & 0x0f) << 4) + ((b[i + 2] & 0xf0) >> 4) + ((b[i + 2] & 0x0f) << 8);
+    s.ch[channel] = CLAMP(v0, TrackerSettings::MIN_PWM, TrackerSettings::MAX_PWM);
+    s.ch[channel + 1] = CLAMP(v1, TrackerSettings::MIN_PWM, TrackerSettings::MAX_PWM);
+  }
+  s.lastrxms = k_uptime_get_32();
+  s.hasdata = true;
+}
+
+static void slotProcessByte(GloveSlot &s, uint8_t data)
+{
+  switch (s.state) {
+    case STATE_DATA_START:
+      if (data == START_STOP) {
+        s.state = STATE_DATA_IN_FRAME;
+        s.bufidx = 0;
+      } else {
+        slotAppendByte(s, data);
+      }
+      break;
+    case STATE_DATA_IN_FRAME:
+      if (data == BYTE_STUFF) {
+        s.state = STATE_DATA_XOR;
+      } else if (data == START_STOP) {
+        s.state = STATE_DATA_IN_FRAME;
+        s.bufidx = 0;
+      } else {
+        slotAppendByte(s, data);
+      }
+      break;
+    case STATE_DATA_XOR:
+      slotAppendByte(s, data ^ STUFF_MASK);
+      s.state = STATE_DATA_IN_FRAME;
+      break;
+    case STATE_DATA_IDLE:
+    default:
+      if (data == START_STOP) {
+        s.bufidx = 0;
+        s.state = STATE_DATA_START;
+      } else {
+        slotAppendByte(s, data);
+      }
+      break;
+  }
+
+  if (s.bufidx >= BLUETOOTH_PACKET_SIZE) {
+    uint8_t crc = 0x00;
+    for (int i = 0; i < 13; i++) crc ^= s.buf[i];
+    if (crc == s.buf[13] && s.buf[0] == 0x80) slotFrameReceived(s);
+    s.state = STATE_DATA_IDLE;
+    s.bufidx = 0;
+  }
+}
+
+// ---- GATT: subscribe to the glove's trainer data (0xFFF0 service, 0xFFF6 characteristic) ------
+static uint8_t notify_func(struct bt_conn *conn, struct bt_gatt_subscribe_params *params,
+                           const void *data, uint16_t length)
+{
+  GloveSlot *s = CONTAINER_OF(params, GloveSlot, sub);
+  if (!data) {
+    LOG_INF("%s glove unsubscribed", s->name);
+    params->value_handle = 0U;
+    return BT_GATT_ITER_STOP;
+  }
+  for (int i = 0; i < length; i++) slotProcessByte(*s, ((const uint8_t *)data)[i]);
+  return BT_GATT_ITER_CONTINUE;
+}
+
+static void discoveryFailed(GloveSlot *s, struct bt_conn *conn, const char *what)
+{
+  LOG_ERR("%s glove: %s - disconnecting to retry", s->name, what);
+  bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+}
+
+// Same discovery steps as the stock Receive mode, which is proven against HeadTracker gloves
+static uint8_t discover_func(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                             struct bt_gatt_discover_params *params)
+{
+  GloveSlot *s = CONTAINER_OF(params, GloveSlot, disc);
+
+  if (!attr) {
+    if (s->discstage < 3) discoveryFailed(s, conn, "trainer service not found");
+    (void)memset(params, 0, sizeof(*params));
+    return BT_GATT_ITER_STOP;
+  }
+
+  int err = 0;
+  if (s->discstage == 0) {  // Found service 0xFFF0 -> look for characteristic 0xFFF6
+    memcpy(&s->discuuid, &frskychar, sizeof(s->discuuid));
+    params->uuid = &s->discuuid.uuid;
+    params->start_handle = attr->handle + 2;
+    params->type = BT_GATT_DISCOVER_DESCRIPTOR;
+    s->discstage = 1;
+    err = bt_gatt_discover(conn, params);
+  } else if (s->discstage == 1) {  // Found 0xFFF6 -> look for its CCC descriptor
+    s->sub.value_handle = attr->handle;
+    memcpy(&s->discuuid, &ccc, sizeof(s->discuuid));
+    params->uuid = &s->discuuid.uuid;
+    params->start_handle = attr->handle + 1;
+    params->type = BT_GATT_DISCOVER_DESCRIPTOR;
+    s->discstage = 2;
+    err = bt_gatt_discover(conn, params);
+  } else if (s->discstage == 2) {  // Found CCC -> subscribe to notifications
+    s->sub.notify = notify_func;
+    s->sub.value = BT_GATT_CCC_NOTIFY;
+    s->sub.ccc_handle = attr->handle;
+    s->discstage = 3;
+    err = bt_gatt_subscribe(conn, &s->sub);
+    if (err == -EALREADY) err = 0;
+    if (!err) LOG_INF("%s glove: subscribed to channel data", s->name);
+  }
+
+  if (err) {
+    char msg[40];
+    snprintf(msg, sizeof(msg), "GATT step %d failed (err %d)", s->discstage, err);
+    discoveryFailed(s, conn, msg);
+  }
+  return BT_GATT_ITER_STOP;
+}
+
+// ---- Scanning and connecting -----------------------------------------------------------------
+static bool advHasFrskyService(struct net_buf_simple *ad)
+{
+  // Walk the advertising data looking for UUID16 0xFFF0
+  struct net_buf_simple_state st;
+  net_buf_simple_save(ad, &st);
+  bool found = false;
+  while (ad->len > 1 && !found) {
+    uint8_t len = net_buf_simple_pull_u8(ad);
+    if (len == 0U || len > ad->len) break;
+    uint8_t type = ad->data[0];
+    if (type == BT_DATA_UUID16_SOME || type == BT_DATA_UUID16_ALL) {
+      for (int i = 1; i + 1 < len; i += 2) {
+        if (sys_get_le16(&ad->data[i]) == 0xFFF0) found = true;
+      }
+    }
+    net_buf_simple_pull(ad, len);
+  }
+  net_buf_simple_restore(ad, &st);
+  return found;
+}
+
+static void device_found(const bt_addr_le_t *addr, int8_t rssi, uint8_t type,
+                         struct net_buf_simple *ad)
+{
+  if (isconnecting) return;
+  if (type != BT_GAP_ADV_TYPE_ADV_IND && type != BT_GAP_ADV_TYPE_ADV_DIRECT_IND) return;
+
+  char addrstr[BT_ADDR_LE_STR_LEN];
+  bt_addr_le_to_str(addr, addrstr, sizeof(addrstr));
+  addrstr[17] = 0;
+
+  GloveSlot *target = nullptr;
+  for (auto &s : slots) {
+    if (s.conn == nullptr && strncasecmp(addrstr, s.cfgaddr, 17) == 0) target = &s;
+  }
+
+  if (!target) {
+    // Not one of our gloves. If it's a HeadTracker/FrSky device, list it so the address can be
+    // read in the GUI / log when setting up hub_config.h.
+    if (type == BT_GAP_ADV_TYPE_ADV_IND && advHasFrskyService(ad)) {
+      trkset.setDataBtRmt(addrstr);
+      static uint32_t lastlog = 0;
+      if (k_uptime_get_32() - lastlog > 2000) {
+        lastlog = k_uptime_get_32();
+        LOG_INF("Seen tracker %s (not configured as LEFT or RIGHT)", addrstr);
+      }
+    }
+    return;
+  }
+
+  // One of our gloves - stop scanning (required before connecting) and connect
+  bt_le_scan_stop();
+  isscanning = false;
+  isconnecting = true;
+  LOG_INF("Connecting to %s glove %s (rssi %d)", target->name, addrstr, rssi);
+
+  struct bt_conn_le_create_param createparm = {
+      .options = (BT_CONN_LE_OPT_NONE),
+      .interval = (0x0060),
+      .window = (0x0060),
+      .interval_coded = 0,
+      .window_coded = 0,
+      .timeout = 0,
+  };
+  int err = bt_conn_le_create(addr, &createparm, hubconparms, &target->conn);
+  if (err) {
+    LOG_ERR("Create connection to %s glove failed (err %d)", target->name, err);
+    target->conn = nullptr;
+    isconnecting = false;
+    start_scan_if_needed();
+  }
+}
+
+static void start_scan_if_needed()
+{
+  if (isscanning || isconnecting) return;
+
+  bool needscan = false;
+  for (auto &s : slots)
+    if (s.conn == nullptr) needscan = true;
+  if (!needscan) return;  // Both gloves connected - keep the radio free for them
+
+  int err = bt_le_scan_start(&scnparams, device_found);
+  if (err && err != -EALREADY) {
+    LOG_ERR("Scanning failed to start (err %d)", err);
+    return;
+  }
+  isscanning = true;
+  LOG_INF("Scanning for gloves");
+}
+
+static void hubconnected(struct bt_conn *conn, uint8_t err)
+{
+  GloveSlot *s = slotForConn(conn);
+  if (!s) return;  // Not a connection we made
+  isconnecting = false;
+
+  if (err) {
+    LOG_ERR("Failed to connect to %s glove (err %d)", s->name, err);
+    bt_conn_unref(s->conn);
+    s->conn = nullptr;
+    start_scan_if_needed();
+    return;
+  }
+
+  LOG_INF("%s glove connected", s->name);
+
+  // Fresh decoder and GATT state for this connection
+  s->hasdata = false;
+  s->state = STATE_DATA_IDLE;
+  s->bufidx = 0;
+  memset(&s->sub, 0, sizeof(s->sub));
+  memset(&s->disc, 0, sizeof(s->disc));
+
+  memcpy(&s->discuuid, &frskyserv, sizeof(s->discuuid));
+  s->disc.uuid = &s->discuuid.uuid;
+  s->disc.func = discover_func;
+  s->disc.start_handle = BT_ATT_FIRST_ATTRIBUTE_HANDLE;
+  s->disc.end_handle = BT_ATT_LAST_ATTRIBUTE_HANDLE;
+  s->disc.type = BT_GATT_DISCOVER_PRIMARY;
+  s->discstage = 0;
+  int derr = bt_gatt_discover(conn, &s->disc);
+  if (derr) discoveryFailed(s, conn, "could not start discovery");
+
+  // Look for the other glove if it isn't connected yet
+  start_scan_if_needed();
+}
+
+static void hubdisconnected(struct bt_conn *conn, uint8_t reason)
+{
+  GloveSlot *s = slotForConn(conn);
+  if (!s) return;
+
+  LOG_WRN("%s glove disconnected (reason 0x%02x)", s->name, reason);
+  s->hasdata = false;  // -> failsafe immediately
+  bt_conn_unref(s->conn);
+  s->conn = nullptr;
+  start_scan_if_needed();
+}
+
+static struct bt_conn_cb hubconn_callbacks = {.connected = hubconnected,
+                                              .disconnected = hubdisconnected,
+                                              .le_param_req = leparamrequested,
+                                              .le_param_updated = leparamupdated,
+                                              .le_phy_updated = lephyupdated};
+
+// ---- Stall guard ------------------------------------------------------------------------------
+// PPM is generated by a timer interrupt that keeps repeating the last channel values on its own.
+// If the channel calculation thread ever stopped, the radio would keep getting the last throttle.
+// This kernel timer checks that the calculation is still running; if it has stalled, PPM output
+// is switched off for good (until reboot), so the radio sees "trainer lost", same as hub off.
+#define HUB_STALL_LIMIT_MS 250
+static volatile uint32_t lastcalcms = 0;
+static volatile bool calcseen = false;
+static volatile bool ppmkilled = false;
+
+static void stallguard_fn(struct k_timer *t)
+{
+  if (!calcseen || ppmkilled) return;  // Not started yet, or already stopped
+  uint32_t now = k_uptime_get_32();
+  if (k_sem_count_get(&flashWriteSemaphore) == 1) {  // Saving settings pauses the calculation
+    lastcalcms = now;
+    return;
+  }
+  if (now - lastcalcms > HUB_STALL_LIMIT_MS) {
+    ppmkilled = true;
+    PpmOut_startStop(true);
+    LOG_ERR("Channel calculation stalled - PPM output stopped. Reboot the hub.");
+  }
+}
+K_TIMER_DEFINE(stallguard_timer, stallguard_fn, NULL);
+
+// ---- BTRmt* interface used by ble.cpp / sense.cpp ----------------------------------------------
+void BTRmtStart()
+{
+  bleconnected = false;
+  for (auto &s : slots) {
+    s.conn = nullptr;
+    s.hasdata = false;
+  }
+  for (auto &a : armed) a = false;
+
+  LOG_INF("Starting Wing Hand hub. LEFT=%s RIGHT=%s", HUB_LEFT_GLOVE_ADDR, HUB_RIGHT_GLOVE_ADDR);
+
+  bt_conn_cb_register(&hubconn_callbacks);
+
+  bt_addr_le_t addrarry[CONFIG_BT_ID_MAX];
+  size_t addrcnt = 1;
+  bt_id_get(addrarry, &addrcnt);
+  if (addrcnt > 0) bt_addr_le_to_str(&addrarry[0], _address, sizeof(_address));
+
+  isscanning = false;
+  isconnecting = false;
+  start_scan_if_needed();
+
+  k_timer_start(&stallguard_timer, K_MSEC(50), K_MSEC(50));
+}
+
+static void closeConnection(struct bt_conn *conn, void *data)
+{
+  bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+}
+
+void BTRmtStop()
+{
+  bt_le_scan_stop();
+  isscanning = false;
+  LOG_INF("Stopping Wing Hand hub");
+  bt_conn_foreach(BT_CONN_TYPE_ALL, closeConnection, NULL);
+  for (auto &s : slots) s.hasdata = false;
+  bt_conn_cb_unregister(&hubconn_callbacks);
+}
+
+void BTRmtExecute()
+{
+  uint32_t now = k_uptime_get_32();
+  int live = 0;
+  for (auto &s : slots)
+    if (gloveLive(s, now)) live++;
+
+  bleconnected = live > 0;
+
+  // LED: off = none, blinking blue = one glove, solid blue = both
+  if (live >= HUB_GLOVE_COUNT) {
+    setLEDFlag(LED_BTCONNECTED);
+    clearLEDFlag(LED_BTSCANNING);
+  } else if (live > 0) {
+    setLEDFlag(LED_BTSCANNING);
+    clearLEDFlag(LED_BTCONNECTED);
+  } else {
+    clearLEDFlag(LED_BTSCANNING);
+    clearLEDFlag(LED_BTCONNECTED);
+  }
+
+  // Status line in the GUI log every 2 seconds
+  static uint32_t laststatus = 0;
+  if (now - laststatus > 2000) {
+    laststatus = now;
+    LOG_INF("Hub: LEFT %s, RIGHT %s", gloveLive(slots[HUB_LEFT], now) ? "OK" : "--",
+            gloveLive(slots[HUB_RIGHT], now) ? "OK" : "--");
+  }
+}
+
+// Called every channel calculation cycle (sense.cpp step 4) for each output channel 0..7.
+// Always returns a valid value (never 0) so this hub fully controls trainer channels 1-8.
+uint16_t BTRmtGetChannel(int channel)
+{
+  if (channel < 0 || channel >= TrackerSettings::BT_CHANNELS) return 0;
+
+  uint32_t now = k_uptime_get_32();
+  if (channel == 0) {  // Heartbeat for the stall guard, once per calculation cycle
+    lastcalcms = now;
+    calcseen = true;
+  }
+
+  for (size_t row = 0; row < ARRAY_SIZE(HUB_MAP); row++) {
+    const HubMapEntry &e = HUB_MAP[row];
+    if (e.out_ch - 1 != channel) continue;
+
+    const GloveSlot &s = slots[e.glove];
+    if (!gloveLive(s, now)) {
+      armed[row] = false;  // Must re-arm after any dropout
+      return e.failsafe_us;
+    }
+
+    uint16_t v = s.ch[e.src_ch - 1];
+    if (e.throttle) {
+      if (HUB_THROTTLE_INVERT) v = 3000 - v;  // Mirror around centre (1500)
+      if (HUB_THROTTLE_REARM_BELOW_US > 0 && !armed[row]) {
+        if (v <= HUB_THROTTLE_REARM_BELOW_US) {
+          armed[row] = true;
+          LOG_INF("Throttle armed (%s hand flat)", s.name);
+        } else {
+          return e.failsafe_us;
+        }
+      }
+    }
+    return v;
+  }
+  return HUB_UNUSED_CH_US;
+}
+
+void BTRmtSetChannel(int channel, const uint16_t value) {}  // Receive only
+
+const char *BTRmtGetAddress() { return _address; }
+
+bool BTRmtGetConnected() { return bleconnected; }
+
+int8_t BTRmtGetRSSI() { return -1; }
+
+void BTRmtSendButtonPress(bool longpress)
+{
+  // The hub has no use for forwarding its button; each glove centres itself at power-up.
+}
+
+// Called by the shared decoder in opentxbt.cpp, which the hub doesn't use.
+void btChannelsDecoded(uint16_t *channels) {}
+
+#endif
