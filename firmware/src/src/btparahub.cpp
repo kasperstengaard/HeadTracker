@@ -7,7 +7,7 @@
  *
  * - Connects only to the two glove addresses in hub_config.h (LEFT / RIGHT), never to others.
  * - Keeps scanning until both gloves are connected; reconnects a glove after it restarts.
- * - Each glove has its own decoder, so packets from the two gloves can never mix.
+ * - Each packet is decoded on its own, so packets from the two gloves can never mix.
  * - Failsafe: a glove that has sent no valid packet for HUB_GLOVE_TIMEOUT_MS is treated as
  *   lost and its channels go to their failsafe values (throttle -> motor off).
  * - RGB LED: off = no glove, blinking blue = one glove, solid blue = both gloves.
@@ -66,11 +66,6 @@ struct GloveSlot {
   struct bt_uuid_16 discuuid;
   uint8_t discstage;
 
-  // FrSky trainer frame decoder state (one per glove)
-  uint8_t buf[BLUETOOTH_LINE_LENGTH + 1];
-  uint8_t bufidx;
-  uint8_t state;
-
   // Latest decoded channels (us) and when they arrived
   volatile uint16_t ch[TrackerSettings::BT_CHANNELS];
   volatile uint32_t lastrxms;
@@ -112,75 +107,64 @@ static bool gloveLive(const GloveSlot &s, uint32_t now)
   return s.conn != nullptr && s.hasdata && (now - s.lastrxms) <= HUB_GLOVE_TIMEOUT_MS;
 }
 
-// ---- Trainer frame decoder (same format as opentxbt.cpp, but one state per glove) -------------
+// ---- Trainer frame decoder ----------------------------------------------------------------------
+// Mirrors the glove's encoder (setTrainer/pushByte in btparahead.cpp) exactly:
+//   every notification starts with one whole frame:
+//   0x7E, 0x80, 12 channel bytes, CRC, 0x7E, then leftover bytes from earlier frames.
+//   0x7E/0x7D in the 0x80 + channel bytes are escaped as 0x7D, byte^0x20.
+//   The CRC (XOR of the 13 unescaped bytes) is sent as is, never escaped.
+// Each notification is decoded on its own. The stock stream decoder (opentxbt.cpp) is not used:
+// it mis-handles escaped bytes and the leftovers, and drops ~1 in 8 frames depending on the
+// hand position - harmless in stock Receive mode, but a dropout (throttle cut) for the hub.
 static constexpr uint8_t START_STOP = 0x7E;
 static constexpr uint8_t BYTE_STUFF = 0x7D;
 static constexpr uint8_t STUFF_MASK = 0x20;
 
-static void slotAppendByte(GloveSlot &s, uint8_t data)
+static bool slotDecodeNotification(GloveSlot &s, const uint8_t *d, uint16_t len)
 {
-  if (s.bufidx < BLUETOOTH_LINE_LENGTH) {
-    s.buf[s.bufidx++] = data;
-    if (data == '\n') s.bufidx = 0;
-  }
-}
+  if (len < 2 || d[0] != START_STOP) return false;
 
-static void slotFrameReceived(GloveSlot &s)
-{
-  const uint8_t *b = s.buf;
-  for (uint8_t channel = 0, i = 1; channel < TrackerSettings::BT_CHANNELS; channel += 2, i += 3) {
-    uint16_t v0 = b[i] + ((b[i + 1] & 0xf0) << 4);
-    uint16_t v1 = ((b[i + 1] & 0x0f) << 4) + ((b[i + 2] & 0xf0) >> 4) + ((b[i + 2] & 0x0f) << 8);
-    s.ch[channel] = CLAMP(v0, TrackerSettings::MIN_PWM, TrackerSettings::MAX_PWM);
-    s.ch[channel + 1] = CLAMP(v1, TrackerSettings::MIN_PWM, TrackerSettings::MAX_PWM);
+  uint8_t frame[BLUETOOTH_PACKET_SIZE];  // 0x80, 12 channel bytes, CRC
+  uint8_t n = 0;
+  bool escaped = false;
+  for (uint16_t i = 1; i < len && n < BLUETOOTH_PACKET_SIZE; i++) {
+    uint8_t b = d[i];
+    if (n == BLUETOOTH_PACKET_SIZE - 1) {
+      frame[n++] = b;  // CRC byte: taken as is
+    } else if (escaped) {
+      frame[n++] = b ^ STUFF_MASK;
+      escaped = false;
+    } else if (b == BYTE_STUFF) {
+      escaped = true;
+    } else if (b == START_STOP) {
+      return false;  // Frame ended early: corrupt
+    } else {
+      frame[n++] = b;
+    }
   }
+  if (n != BLUETOOTH_PACKET_SIZE || frame[0] != 0x80) return false;
+
+  uint8_t crc = 0x00;
+  for (int i = 0; i < BLUETOOTH_PACKET_SIZE - 1; i++) crc ^= frame[i];
+  if (crc != frame[BLUETOOTH_PACKET_SIZE - 1]) return false;
+
+  // Decode, and reject the whole frame if any value is outside what a glove can send. The XOR
+  // checksum is weak: a corrupted escape byte can shift the frame and still pass it, but the
+  // shifted frame then (in all cases found by the tests) contains an impossible value.
+  // (Bluetooth's own link-layer CRC already discards almost all corrupted packets before this.)
+  uint16_t vals[TrackerSettings::BT_CHANNELS];
+  for (uint8_t channel = 0, i = 1; channel < TrackerSettings::BT_CHANNELS; channel += 2, i += 3) {
+    vals[channel] = frame[i] + ((frame[i + 1] & 0xf0) << 4);
+    vals[channel + 1] = ((frame[i + 1] & 0x0f) << 4) + ((frame[i + 2] & 0xf0) >> 4) +
+                        ((frame[i + 2] & 0x0f) << 8);
+  }
+  for (uint16_t v : vals)
+    if (v < TrackerSettings::MIN_PWM || v > TrackerSettings::MAX_PWM) return false;
+
+  for (int c = 0; c < TrackerSettings::BT_CHANNELS; c++) s.ch[c] = vals[c];
   s.lastrxms = k_uptime_get_32();
   s.hasdata = true;
-}
-
-static void slotProcessByte(GloveSlot &s, uint8_t data)
-{
-  switch (s.state) {
-    case STATE_DATA_START:
-      if (data == START_STOP) {
-        s.state = STATE_DATA_IN_FRAME;
-        s.bufidx = 0;
-      } else {
-        slotAppendByte(s, data);
-      }
-      break;
-    case STATE_DATA_IN_FRAME:
-      if (data == BYTE_STUFF) {
-        s.state = STATE_DATA_XOR;
-      } else if (data == START_STOP) {
-        s.state = STATE_DATA_IN_FRAME;
-        s.bufidx = 0;
-      } else {
-        slotAppendByte(s, data);
-      }
-      break;
-    case STATE_DATA_XOR:
-      slotAppendByte(s, data ^ STUFF_MASK);
-      s.state = STATE_DATA_IN_FRAME;
-      break;
-    case STATE_DATA_IDLE:
-    default:
-      if (data == START_STOP) {
-        s.bufidx = 0;
-        s.state = STATE_DATA_START;
-      } else {
-        slotAppendByte(s, data);
-      }
-      break;
-  }
-
-  if (s.bufidx >= BLUETOOTH_PACKET_SIZE) {
-    uint8_t crc = 0x00;
-    for (int i = 0; i < 13; i++) crc ^= s.buf[i];
-    if (crc == s.buf[13] && s.buf[0] == 0x80) slotFrameReceived(s);
-    s.state = STATE_DATA_IDLE;
-    s.bufidx = 0;
-  }
+  return true;
 }
 
 // ---- GATT: subscribe to the glove's trainer data (0xFFF0 service, 0xFFF6 characteristic) ------
@@ -193,7 +177,7 @@ static uint8_t notify_func(struct bt_conn *conn, struct bt_gatt_subscribe_params
     params->value_handle = 0U;
     return BT_GATT_ITER_STOP;
   }
-  for (int i = 0; i < length; i++) slotProcessByte(*s, ((const uint8_t *)data)[i]);
+  slotDecodeNotification(*s, (const uint8_t *)data, length);
   return BT_GATT_ITER_CONTINUE;
 }
 
@@ -359,8 +343,6 @@ static void hubconnected(struct bt_conn *conn, uint8_t err)
 
   // Fresh decoder and GATT state for this connection
   s->hasdata = false;
-  s->state = STATE_DATA_IDLE;
-  s->bufidx = 0;
   memset(&s->sub, 0, sizeof(s->sub));
   memset(&s->disc, 0, sizeof(s->disc));
 

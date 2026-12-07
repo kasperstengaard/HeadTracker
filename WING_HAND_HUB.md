@@ -128,7 +128,20 @@ Compared with today's single glove straight to the X10S:
 
 The glove-to-hub Bluetooth hop *replaces* the glove-to-X10S hop. So expect about **+10–15 ms on average, up to about +25 ms**. That's roughly 2–4 frames at 240 fps.
 
-## 7. Building it yourself (optional)
+## 7. Logic tests (no hardware needed)
+
+`firmware/src/tests/hub/run_tests.sh` runs the hub code on a normal PC. A copy of the glove's own packet encoder feeds it packets, and the tests check:
+- every value 988–2012 on every channel decodes correctly;
+- 20 000 interleaved packets from two gloves: no drops, no mix-ups;
+- 43 000+ corrupted or truncated packets are all rejected;
+- the channel table, the 150 ms failsafe, disconnects, the throttle re-arm, the LED states and the stall guard;
+- an unknown tracker is never connected.
+
+To run them (Linux, macOS or the Dev Container): `./run_tests.sh`.
+
+These tests found a real problem before any hardware was involved. The stock HeadTracker packet decoder drops about 1 in 8 packets, depending on the hand angle: harmless in stock Receive mode, but a throttle cut for the hub. The hub now uses its own decoder and drops none.
+
+## 8. Building it yourself (optional)
 
 HeadTracker uses Zephyr 3.7.1 with `west`, not PlatformIO. On Windows the easiest route is the repo's VS Code **Dev Container** (Docker Desktop + the VS Code *Dev Containers* extension, then *Reopen in Container*). Inside it:
 
