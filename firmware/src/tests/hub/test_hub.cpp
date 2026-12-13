@@ -7,7 +7,7 @@
 
 #define CONFIG_BT 1
 #define HT_HUB 1
-#include "../../src/btparahub.cpp"
+#include HUB_SRC  // set by run_tests.sh (location differs between v2.2x and v2.4x)
 
 #include <stdlib.h>
 #include <initializer_list>
@@ -26,8 +26,14 @@ void leparamupdated(struct bt_conn *, uint16_t, uint16_t, uint16_t) {}
 void lephyupdated(struct bt_conn *, struct bt_conn_le_phy_info *) {}
 int bt_le_scan_start(const struct bt_le_scan_param *, bt_le_scan_cb_t) { return 0; }
 int bt_le_scan_stop(void) { return 0; }
+static struct bt_conn fakeconns[8];
+static int nfakeconns = 0;
 int bt_conn_le_create(const bt_addr_le_t *, const struct bt_conn_le_create_param *,
-                      const struct bt_le_conn_param *, struct bt_conn **) { return 0; }
+                      const struct bt_le_conn_param *, struct bt_conn **conn)
+{
+  *conn = &fakeconns[nfakeconns++ % 8];  // Like Zephyr: hands back a new connection object
+  return 0;
+}
 void bt_conn_unref(struct bt_conn *) {}
 int bt_conn_disconnect(struct bt_conn *, uint8_t) { return 0; }
 int bt_gatt_discover(struct bt_conn *, struct bt_gatt_discover_params *) { return 0; }
@@ -342,6 +348,39 @@ static void test_corrupt_rejected()
   printf("  %d of %d corrupted packets accepted with wrong values\n", accepted_wrong, total);
 }
 
+// The configured gloves go into the right slot, whichever order they show up in
+static void test_addresses_assigned()
+{
+  printf("addresses: LEFT and RIGHT gloves land in the right slot\n");
+  resetAll();
+  uint8_t adv[] = {3, BT_DATA_UUID16_SOME, 0xF0, 0xFF};
+  struct net_buf_simple ad = {adv, sizeof(adv)};
+  // Parse "AA:BB:CC:DD:EE:FF" into Zephyr's byte order (reversed)
+  auto parse = [](const char *str, bt_addr_le_t &a) {
+    unsigned b[6];
+    sscanf(str, "%x:%x:%x:%x:%x:%x", &b[5], &b[4], &b[3], &b[2], &b[1], &b[0]);
+    a.type = 1;
+    for (int i = 0; i < 6; i++) a.a[i] = (uint8_t)b[i];
+  };
+  bt_addr_le_t right, left;
+  parse(HUB_RIGHT_GLOVE_ADDR, right);
+  parse(HUB_LEFT_GLOVE_ADDR, left);
+
+  device_found(&right, -50, BT_GAP_ADV_TYPE_ADV_IND, &ad);  // right shows up first
+  CHECK(isconnecting && slots[HUB_RIGHT].conn != nullptr, "RIGHT glove address must start a RIGHT connection");
+  CHECK(slots[HUB_LEFT].conn == nullptr, "RIGHT glove must not be put in the LEFT slot");
+  struct bt_conn *rc = slots[HUB_RIGHT].conn;
+  hubconnected(rc, 0);
+  CHECK(!isconnecting, "connecting flag must clear after connect");
+
+  device_found(&right, -50, BT_GAP_ADV_TYPE_ADV_IND, &ad);  // already connected: ignored
+  CHECK(!isconnecting, "an already connected glove must not be connected twice");
+
+  device_found(&left, -50, BT_GAP_ADV_TYPE_ADV_IND, &ad);
+  CHECK(isconnecting && slots[HUB_LEFT].conn != nullptr, "LEFT glove address must start a LEFT connection");
+  CHECK(slots[HUB_RIGHT].conn == rc, "RIGHT slot must be unchanged");
+}
+
 int main()
 {
   test_decode_every_value();
@@ -353,6 +392,7 @@ int main()
   test_led();
   test_stall_guard();
   test_wrong_address_ignored();
+  test_addresses_assigned();
   printf("\n%d checks, %d failures -> %s\n", checks, failures, failures ? "FAILED" : "ALL PASSED");
   return failures ? 1 : 0;
 }

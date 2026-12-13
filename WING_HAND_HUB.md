@@ -11,6 +11,8 @@ RIGHT glove (Nano 33 BLE Sense Rev2, stock HeadTracker v2.40) --BLE--/
 - **Gloves:** stock firmware, no changes. Either glove can still fly the single-glove setup straight to the X10S.
 - **Hub:** HeadTracker v2.40 built with `-DHT_HUB=y` (branch `wing-hand-hub`). Everything you can change is in `firmware/src/src/include/hub_config.h`.
 
+> **Your gloves and GUI are v2.2x, so use branch `wing-hand-hub-v2.2` and its guide.** The GUI only connects to firmware of its own major version. This branch is for a future move to GUI v2.4; the hub code is identical on both.
+
 ## What the hub does
 
 | Hub output | Source | When that glove is lost |
@@ -38,15 +40,11 @@ RIGHT glove (Nano 33 BLE Sense Rev2, stock HeadTracker v2.40) --BLE--/
 The hub only connects to the two addresses in `hub_config.h`:
 
 ```c
-#define HUB_LEFT_GLOVE_ADDR  "AA:BB:CC:DD:EE:FF"
-#define HUB_RIGHT_GLOVE_ADDR "11:22:33:44:55:66"
+#define HUB_LEFT_GLOVE_ADDR  "DB:2F:4C:02:57:DF"  // "glove 1"
+#define HUB_RIGHT_GLOVE_ADDR "E6:28:CC:13:35:BE"  // "glove 2" (today's flying glove)
 ```
 
-Send me the two addresses and I'll build the `.bin` files. Or build them yourself (section 7).
-
-**First-flash file (addresses still 00:00…):** connects to nothing, so it outputs failsafe values permanently. It's useful for two things:
-- It checks the wiring and the failsafe values on the Channel Monitor: TR1 and TR4 at 0 %, TR5 at −100 %.
-- Its log shows `Seen tracker XX:XX:… (not configured as LEFT or RIGHT)` for every powered glove nearby, which is another way to read the addresses.
+A tracker that isn't one of these two is never connected. The hub's log shows it as `Seen tracker XX:XX:… (not configured as LEFT or RIGHT)`, which is a handy way to read a new glove's address.
 
 Pick the file that matches the **hub board's** revision (label on the board or box):
 - ABX00030 (Nano 33 BLE Rev1) → `arduino_nano_33_ble_HUB-…bin`

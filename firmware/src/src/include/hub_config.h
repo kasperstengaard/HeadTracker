@@ -20,8 +20,8 @@
 //    The hub ONLY connects to these two addresses - never to "whichever glove shows up first".
 //    While an address is left at 00:00:00:00:00:00 that glove is never connected.
 // -------------------------------------------------------------------------------------------
-#define HUB_LEFT_GLOVE_ADDR  "00:00:00:00:00:00"
-#define HUB_RIGHT_GLOVE_ADDR "00:00:00:00:00:00"
+#define HUB_LEFT_GLOVE_ADDR  "DB:2F:4C:02:57:DF"  // "glove 1"
+#define HUB_RIGHT_GLOVE_ADDR "E6:28:CC:13:35:BE"  // "glove 2" (today's flying glove)
 
 // -------------------------------------------------------------------------------------------
 // 2) Throttle direction.
@@ -34,8 +34,9 @@
 // 3) Output channel table.
 //    Each row: take channel <src_ch> from <glove> and put it on hub output channel <out_ch>.
 //    Channel numbers are 1-based, like TR1..TR8 on the radio. Outputs 1..8 are available.
-//    Every glove sends: ch1 = pitch (tilt), ch2 = yaw (pan), ch4 = roll, as configured in
-//    each glove's GUI (Tilt/Pan/Roll Output Channel).
+//    Both gloves must use the same GUI channel settings. On these gloves the board is mounted
+//    turned 90 degrees, so: ch1 = hand pitch (GUI "Roll"), ch4 = hand roll (GUI "Tilt"),
+//    ch2 = yaw (GUI "Pan", unused).
 //
 //    failsafe_us : value sent while that glove is not connected or has gone silent.
 //    throttle    : true for the throttle row. It gets HUB_THROTTLE_INVERT and the

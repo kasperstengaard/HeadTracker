@@ -5,7 +5,10 @@ set -e
 cd "$(dirname "$0")"
 EXTRA=""
 [ "$1" = "-v" ] && EXTRA="-DTEST_VERBOSE"
+# The hub source is in src/ (v2.4x) or src/targets/nrf52/ (v2.2x)
+SRC=../../src/btparahub.cpp
+[ -f ../../src/targets/nrf52/btparahub.cpp ] && SRC=../../src/targets/nrf52/btparahub.cpp
 g++ -std=c++11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -g \
   -fsanitize=address,undefined $EXTRA \
-  -I stubs -I ../../src/include test_hub.cpp -o /tmp/test_hub
+  -DHUB_SRC="\"$SRC\"" -I stubs -I ../../src/include test_hub.cpp -o /tmp/test_hub
 /tmp/test_hub

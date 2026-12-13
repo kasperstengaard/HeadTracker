@@ -18,6 +18,9 @@
 #if defined(CONFIG_BT) && defined(HT_HUB)
 
 #include <strings.h>
+
+// The same file builds on HeadTracker v2.4x (Zephyr 3.x, west) and v2.2x (Zephyr 2.7, PlatformIO).
+#if __has_include(<zephyr/kernel.h>)  // ---- Zephyr 3.x: HeadTracker v2.4x
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gatt.h>
@@ -28,15 +31,47 @@
 #include <zephyr/net/buf.h>
 #include <zephyr/sys/byteorder.h>
 
+#include "PPMOut.h"
+#include "soc_flash.h"
+
+LOG_MODULE_REGISTER(btparahub);
+
+#define HUB_SAVING_SETTINGS() (k_sem_count_get(&flashWriteSemaphore) == 1)
+#define HUB_PPM_STOP() PpmOut_startStop(true)
+
+#else  // ---- Zephyr 2.7: HeadTracker v2.2x
+#include <bluetooth/bluetooth.h>
+#include <bluetooth/conn.h>
+#include <bluetooth/gatt.h>
+#include <bluetooth/hci.h>
+#include <bluetooth/uuid.h>
+#include <net/buf.h>
+#include <sys/byteorder.h>
+#include <zephyr.h>
+
+#include "PPMOut.h"
+#include "log.h"
+#include "soc_flash.h"
+
+#undef LOG_INF  // Use HeadTracker v2.2x's own logger (shows in the GUI log)
+#undef LOG_WRN
+#undef LOG_ERR
+#define LOG_INF(...) LOGI(__VA_ARGS__)
+#define LOG_WRN(...) LOGW(__VA_ARGS__)
+#define LOG_ERR(...) LOGE(__VA_ARGS__)
+#ifndef BT_ATT_FIRST_ATTRIBUTE_HANDLE
+#define BT_ATT_FIRST_ATTRIBUTE_HANDLE 0x0001
+#define BT_ATT_LAST_ATTRIBUTE_HANDLE 0xffff
+#endif
+#define HUB_SAVING_SETTINGS() (pauseForFlash)
+#define HUB_PPM_STOP() PpmOut_setPin(-1)  // Stays off: the pin is only re-applied on a settings change
+#endif
+
 #include "btpararmt.h"
 #include "hub_config.h"
 #include "io.h"
 #include "opentxbt.h"
-#include "PPMOut.h"
-#include "soc_flash.h"
 #include "trackersettings.h"
-
-LOG_MODULE_REGISTER(btparahub);
 
 // ---- Compile-time checks of the table in hub_config.h ----------------------------------------
 // (C++11: constexpr functions must be a single return statement, hence the recursion)
@@ -392,13 +427,13 @@ static void stallguard_fn(struct k_timer *t)
 {
   if (!calcseen || ppmkilled) return;  // Not started yet, or already stopped
   uint32_t now = k_uptime_get_32();
-  if (k_sem_count_get(&flashWriteSemaphore) == 1) {  // Saving settings pauses the calculation
+  if (HUB_SAVING_SETTINGS()) {  // Saving settings pauses the calculation
     lastcalcms = now;
     return;
   }
   if (now - lastcalcms > HUB_STALL_LIMIT_MS) {
     ppmkilled = true;
-    PpmOut_startStop(true);
+    HUB_PPM_STOP();
     LOG_ERR("Channel calculation stalled - PPM output stopped. Reboot the hub.");
   }
 }
@@ -416,7 +451,11 @@ void BTRmtStart()
 
   LOG_INF("Starting Wing Hand hub. LEFT=%s RIGHT=%s", HUB_LEFT_GLOVE_ADDR, HUB_RIGHT_GLOVE_ADDR);
 
-  bt_conn_cb_register(&hubconn_callbacks);
+  static bool cbregistered = false;  // Register once: Zephyr 2.7 corrupts its list on a repeat
+  if (!cbregistered) {
+    bt_conn_cb_register(&hubconn_callbacks);
+    cbregistered = true;
+  }
 
   bt_addr_le_t addrarry[CONFIG_BT_ID_MAX];
   size_t addrcnt = 1;
@@ -442,7 +481,8 @@ void BTRmtStop()
   LOG_INF("Stopping Wing Hand hub");
   bt_conn_foreach(BT_CONN_TYPE_ALL, closeConnection, NULL);
   for (auto &s : slots) s.hasdata = false;
-  bt_conn_cb_unregister(&hubconn_callbacks);
+  // Callbacks stay registered; they ignore connections that aren't ours (Zephyr 2.7 can't
+  // unregister, and BTRmtStart only registers once)
 }
 
 void BTRmtExecute()
