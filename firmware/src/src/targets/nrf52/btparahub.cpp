@@ -125,6 +125,15 @@ static volatile bool isscanning = false;
 static volatile bool isconnecting = false;
 static char _address[18] = "00:00:00:00:00:00";
 
+// Fast scan while no glove is connected. Once one glove is connected, scan gently for the other:
+// the bench test showed a full-speed scan delaying the connected glove's packets (bunched, gaps of
+// ~40 ms). 20 ms of every 160 ms still finds an advertising glove within about a second.
+static struct bt_le_scan_param scnparams_gentle = {
+    .type = BT_LE_SCAN_TYPE_PASSIVE,
+    .options = BT_LE_SCAN_OPT_NONE,
+    .interval = 0x0100,  // 160 ms
+    .window = 0x0020,    // 20 ms
+};
 static struct bt_le_scan_param scnparams = {
     .type = BT_LE_SCAN_TYPE_PASSIVE,  // Gloves put everything in the advertisement; no scan requests
     .options = BT_LE_SCAN_OPT_NONE,
@@ -375,11 +384,14 @@ static void start_scan_if_needed()
   if (isscanning || isconnecting || scanheld) return;
 
   bool needscan = false;
-  for (auto &s : slots)
+  bool anyconnected = false;
+  for (auto &s : slots) {
     if (s.conn == nullptr) needscan = true;
+    else anyconnected = true;
+  }
   if (!needscan) return;  // Both gloves connected - keep the radio free for them
 
-  int err = bt_le_scan_start(&scnparams, device_found);
+  int err = bt_le_scan_start(anyconnected ? &scnparams_gentle : &scnparams, device_found);
   if (err && err != -EALREADY) {
     LOG_ERR("Scanning failed to start (err %d)", err);
     return;
