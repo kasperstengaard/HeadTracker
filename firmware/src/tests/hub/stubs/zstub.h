@@ -15,6 +15,8 @@
 // ---- time / kernel (test controls the clock) ----
 extern uint32_t test_now_ms;
 static inline uint32_t k_uptime_get_32() { return test_now_ms; }
+static inline uint32_t k_cycle_get_32() { return test_now_ms * 1000; }
+static inline uint32_t k_cyc_to_us_floor32(uint32_t c) { return c; }
 struct k_sem { int count; };
 static inline int k_sem_count_get(struct k_sem *s) { return s->count; }
 struct k_timer { void (*fn)(struct k_timer *); };

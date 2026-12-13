@@ -106,6 +106,13 @@ struct GloveSlot {
   volatile uint16_t ch[TrackerSettings::BT_CHANNELS];
   volatile uint32_t lastrxms;
   volatile bool hasdata;
+
+  // Link statistics for the status log (reset every report)
+  volatile uint32_t statpkts;     // Valid packets received
+  volatile uint32_t statbunched;  // Packets arriving < 3 ms after the previous one (queue draining)
+  volatile uint32_t statmaxgap;   // Longest gap between packets (ms)
+  volatile uint32_t statlastus;
+  uint32_t statlastreport;
 };
 
 static GloveSlot slots[HUB_GLOVE_COUNT] = {
@@ -217,7 +224,16 @@ static uint8_t notify_func(struct bt_conn *conn, struct bt_gatt_subscribe_params
     params->value_handle = 0U;
     return BT_GATT_ITER_STOP;
   }
-  slotDecodeNotification(*s, (const uint8_t *)data, length);
+  if (slotDecodeNotification(*s, (const uint8_t *)data, length)) {
+    uint32_t nowus = k_cyc_to_us_floor32(k_cycle_get_32());
+    uint32_t gapus = nowus - s->statlastus;
+    if (s->statpkts > 0) {
+      if (gapus < 3000) s->statbunched++;
+      if (gapus / 1000 > s->statmaxgap) s->statmaxgap = gapus / 1000;
+    }
+    s->statlastus = nowus;
+    s->statpkts++;
+  }
   return BT_GATT_ITER_CONTINUE;
 }
 
@@ -571,15 +587,25 @@ void BTRmtExecute()
 
   // Status line in the GUI log every 2 seconds
   static uint32_t laststatus = 0;
-  if (now - laststatus > 1000) {
+  if (now - laststatus > 2000) {
     laststatus = now;
     LOG_INF("Hub: LEFT %s, RIGHT %s", gloveLive(slots[HUB_LEFT], now) ? "OK" : "--",
             gloveLive(slots[HUB_RIGHT], now) ? "OK" : "--");
-    // What each glove is sending (its channels 1-4), straight from the Bluetooth packets
+    // Link quality per glove. A glove sends 80 packets/s. "bunched" packets arrive back to back:
+    // they had queued up in the glove, i.e. delay. Should be ~0.
     for (auto &g : slots)
-      if (gloveLive(g, now))
-        LOG_INF("  %s glove sends: ch1 %u  ch2 %u  ch3 %u  ch4 %u", g.name, (unsigned)g.ch[0],
-                (unsigned)g.ch[1], (unsigned)g.ch[2], (unsigned)g.ch[3]);
+      if (gloveLive(g, now)) {
+        uint32_t secs = (now - g.statlastreport) / 1000;
+        LOG_INF("  %s: %u packets/s, %u bunched, longest gap %u ms, ch1 %u ch4 %u", g.name,
+                (unsigned)(secs ? g.statpkts / secs : g.statpkts), (unsigned)g.statbunched,
+                (unsigned)g.statmaxgap, (unsigned)g.ch[0], (unsigned)g.ch[3]);
+      }
+    for (auto &g : slots) {
+      g.statpkts = 0;
+      g.statbunched = 0;
+      g.statmaxgap = 0;
+      g.statlastreport = now;
+    }
     if (lastcrash.count > 0 || (lastresetreason & ((1u << 1) | (1u << 3))))
       LOG_WRN("Last reset: %s (0x%x)", resetReasonText(lastresetreason), (unsigned)lastresetreason);
     if (ppmkilled) LOG_ERR("Channel calculation stalled - PPM output stopped. Reboot the hub.");
