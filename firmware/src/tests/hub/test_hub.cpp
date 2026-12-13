@@ -18,6 +18,12 @@ uint32_t test_ledflags = 0;
 int test_ppm_stopped = 0;
 struct k_sem flashWriteSemaphore = {0};
 TrackerSettings trkset;
+// Normally in hub_fatal.c (board only)
+struct HubCrashRecord hub_crashrec;
+uint32_t hubCrashCheck(const struct HubCrashRecord *r)
+{
+  return r->magic ^ r->count ^ r->reason ^ r->pc ^ r->lr ^ r->thread ^ 0xA5A5A5A5u;
+}
 volatile bool bleconnected = false;
 struct bt_uuid_16 ccc, frskyserv, frskychar;
 struct bt_le_conn_param test_conn_param;
@@ -381,6 +387,23 @@ static void test_addresses_assigned()
   CHECK(slots[HUB_RIGHT].conn == rc, "RIGHT slot must be unchanged");
 }
 
+static void test_crash_report()
+{
+  printf("Crash report after a crash reset, ignored after power-on\n");
+  memset(&hub_crashrec, 0x5A, sizeof(hub_crashrec));  // Random RAM at power-on
+  lastcrash = HubCrashRecord{};
+  BTRmtStop();
+  BTRmtStart();
+  CHECK(lastcrash.count == 0, "garbage RAM taken as a crash record");
+
+  hub_crashrec = HubCrashRecord{HUB_CRASH_MAGIC, 2, 0, 0x1234, 0x5678, 0x2000abcd, 0};
+  hub_crashrec.check = hubCrashCheck(&hub_crashrec);
+  BTRmtStop();
+  BTRmtStart();
+  CHECK(lastcrash.count == 2 && lastcrash.pc == 0x1234, "crash record not picked up");
+  lastcrash = HubCrashRecord{};
+}
+
 int main()
 {
   test_decode_every_value();
@@ -393,6 +416,7 @@ int main()
   test_stall_guard();
   test_wrong_address_ignored();
   test_addresses_assigned();
+  test_crash_report();
   printf("\n%d checks, %d failures -> %s\n", checks, failures, failures ? "FAILED" : "ALL PASSED");
   return failures ? 1 : 0;
 }
