@@ -31,6 +31,9 @@
 #include "opentxbt.h"
 #include "trackersettings.h"
 
+// The Wing Hand hub build (HT_HUB) uses btparahub.cpp instead of this file
+#if !defined(HT_HUB)
+
 
 static uint16_t chan_vals[TrackerSettings::BT_CHANNELS];
 uint16_t chanoverrides = 0xFFFF;  // Default to all enabled
@@ -568,3 +571,5 @@ void BTRmtExecute()
     clearLEDFlag(LED_BTCONNECTED);
   }
 }
+
+#endif  // !HT_HUB

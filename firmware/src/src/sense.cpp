@@ -554,9 +554,16 @@ void calculate_Thread()
     }
     lastbutmode = buttonpresmode;
 
+#if defined(HT_HUB)
+    // Wing Hand hub: the hub's own IMU must never drive an output, whatever the GUI says
+    int tltch = -1;
+    int rllch = -1;
+    int panch = -1;
+#else
     int tltch = trkset.getTltCh();
     int rllch = trkset.getRllCh();
     int panch = trkset.getPanCh();
+#endif
     if (tltch > 0)
       channel_data[tltch - 1] = trpOutputEnabled == true ? tiltout_ui : trkset.getTlt_Cnt();
     if (rllch > 0)
