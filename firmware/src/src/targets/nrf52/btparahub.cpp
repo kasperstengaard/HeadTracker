@@ -570,10 +570,15 @@ void BTRmtExecute()
 
   // Status line in the GUI log every 2 seconds
   static uint32_t laststatus = 0;
-  if (now - laststatus > 2000) {
+  if (now - laststatus > 1000) {
     laststatus = now;
     LOG_INF("Hub: LEFT %s, RIGHT %s", gloveLive(slots[HUB_LEFT], now) ? "OK" : "--",
             gloveLive(slots[HUB_RIGHT], now) ? "OK" : "--");
+    // What each glove is sending (its channels 1-4), straight from the Bluetooth packets
+    for (auto &g : slots)
+      if (gloveLive(g, now))
+        LOG_INF("  %s glove sends: ch1 %u  ch2 %u  ch3 %u  ch4 %u", g.name, (unsigned)g.ch[0],
+                (unsigned)g.ch[1], (unsigned)g.ch[2], (unsigned)g.ch[3]);
     if (lastcrash.count > 0 || (lastresetreason & ((1u << 1) | (1u << 3))))
       LOG_WRN("Last reset: %s (0x%x)", resetReasonText(lastresetreason), (unsigned)lastresetreason);
     if (ppmkilled) LOG_ERR("Channel calculation stalled - PPM output stopped. Reboot the hub.");
