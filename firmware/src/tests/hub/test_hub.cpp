@@ -424,9 +424,11 @@ static void test_crash_report()
 
 static void test_param_requests()
 {
-  printf("Connection-parameter requests: refuse the gloves' 12.5 ms, accept %d or slower\n", HUB_CONN_INTERVAL);
+  printf("Connection-parameter requests: refuse the gloves' 12.5 ms, keep %d\n", HUB_CONN_INTERVAL);
   struct bt_le_conn_param fast = {10, 10, 0, 100}, ok = {HUB_CONN_INTERVAL, HUB_CONN_INTERVAL, 0, 100};
   CHECK(!hubparamrequested(nullptr, &fast), "12.5 ms request must be refused");
+  struct bt_le_conn_param slow = {16, 16, 0, 100};
+  CHECK(!hubparamrequested(nullptr, &slow), "20 ms request must be refused");
   CHECK(hubparamrequested(nullptr, &ok), "%d request should be accepted", HUB_CONN_INTERVAL);
 }
 

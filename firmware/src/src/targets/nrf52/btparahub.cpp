@@ -125,11 +125,11 @@ static struct bt_le_scan_param scnparams = {
     .window = BT_GAP_SCAN_FAST_WINDOW,
 };
 
-// Connection interval 20 ms (16 x 1.25 ms), no latency, 1 s link timeout.
-// Stock Receive mode uses 12.5 ms for its one link. With two links plus connecting, that schedule
-// was too crowded for the Zephyr 2.7 controller (assert in lll.c:658 when opening the 2nd link).
-// The gloves send every 12.5 ms; at 20 ms each connection event carries 1-2 packets.
-#define HUB_CONN_INTERVAL 16
+// Connection interval 10 ms (8 x 1.25 ms), no latency, 1 s link timeout.
+// The gloves send a packet every 12.5 ms, so the link must run FASTER than that: at 20 ms the
+// packets queued up in the glove and the bench test showed a very long delay. (The earlier
+// crowding/timeouts were caused by the gloves' Coded PHY request, now refused in hub.conf.)
+#define HUB_CONN_INTERVAL 8
 static struct bt_le_conn_param *hubconparms =
     BT_LE_CONN_PARAM(HUB_CONN_INTERVAL, HUB_CONN_INTERVAL, 0, BT_CONN_LOST_TIME);
 
@@ -419,12 +419,13 @@ static void hubdisconnected(struct bt_conn *conn, uint8_t reason)
   start_scan_if_needed();
 }
 
-// The gloves ask for 12.5 ms right after connecting (stock Head mode does this once). With two
-// links that schedule is too crowded: the bench test showed the link dropping (reason 0x08,
-// timeout) about a second after accepting it. Refuse anything faster than HUB_CONN_INTERVAL.
+// The gloves ask for 12.5 ms right after connecting (stock Head mode does this once). That is
+// exactly their send rate, so any missed event would leave a queue that never drains. Keep
+// HUB_CONN_INTERVAL: refuse requests that don't allow it. The glove ignores a refusal.
 static bool hubparamrequested(struct bt_conn *conn, struct bt_le_conn_param *param)
 {
-  if (param->interval_min >= HUB_CONN_INTERVAL) return true;
+  if (param->interval_min <= HUB_CONN_INTERVAL && param->interval_max >= HUB_CONN_INTERVAL)
+    return true;
   GloveSlot *s = slotForConn(conn);
   LOG_INF("%s glove asked for a %d x 1.25 ms interval - keeping %d", s ? s->name : "?",
           param->interval_min, HUB_CONN_INTERVAL);
