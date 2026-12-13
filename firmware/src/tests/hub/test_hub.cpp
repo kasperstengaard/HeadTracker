@@ -422,6 +422,14 @@ static void test_crash_report()
   CHECK(!scanheld && isscanning, "normal start: should scan straight away");
 }
 
+static void test_param_requests()
+{
+  printf("Connection-parameter requests: refuse the gloves' 12.5 ms, accept %d or slower\n", HUB_CONN_INTERVAL);
+  struct bt_le_conn_param fast = {10, 10, 0, 100}, ok = {HUB_CONN_INTERVAL, HUB_CONN_INTERVAL, 0, 100};
+  CHECK(!hubparamrequested(nullptr, &fast), "12.5 ms request must be refused");
+  CHECK(hubparamrequested(nullptr, &ok), "%d request should be accepted", HUB_CONN_INTERVAL);
+}
+
 int main()
 {
   test_decode_every_value();
@@ -435,6 +443,7 @@ int main()
   test_wrong_address_ignored();
   test_addresses_assigned();
   test_crash_report();
+  test_param_requests();
   printf("\n%d checks, %d failures -> %s\n", checks, failures, failures ? "FAILED" : "ALL PASSED");
   return failures ? 1 : 0;
 }

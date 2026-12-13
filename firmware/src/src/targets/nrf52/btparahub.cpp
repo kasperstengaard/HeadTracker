@@ -419,9 +419,21 @@ static void hubdisconnected(struct bt_conn *conn, uint8_t reason)
   start_scan_if_needed();
 }
 
+// The gloves ask for 12.5 ms right after connecting (stock Head mode does this once). With two
+// links that schedule is too crowded: the bench test showed the link dropping (reason 0x08,
+// timeout) about a second after accepting it. Refuse anything faster than HUB_CONN_INTERVAL.
+static bool hubparamrequested(struct bt_conn *conn, struct bt_le_conn_param *param)
+{
+  if (param->interval_min >= HUB_CONN_INTERVAL) return true;
+  GloveSlot *s = slotForConn(conn);
+  LOG_INF("%s glove asked for a %d x 1.25 ms interval - keeping %d", s ? s->name : "?",
+          param->interval_min, HUB_CONN_INTERVAL);
+  return false;
+}
+
 static struct bt_conn_cb hubconn_callbacks = {.connected = hubconnected,
                                               .disconnected = hubdisconnected,
-                                              .le_param_req = leparamrequested,
+                                              .le_param_req = hubparamrequested,
                                               .le_param_updated = leparamupdated,
                                               .le_phy_updated = lephyupdated};
 
