@@ -24,6 +24,8 @@ uint32_t hubCrashCheck(const struct HubCrashRecord *r)
 {
   return r->magic ^ r->count ^ r->reason ^ r->pc ^ r->lr ^ r->thread ^ 0xA5A5A5A5u;
 }
+uint32_t test_resetreason = 0;
+uint32_t hubResetReason(void) { return test_resetreason; }
 volatile bool bleconnected = false;
 struct bt_uuid_16 ccc, frskyserv, frskychar;
 struct bt_le_conn_param test_conn_param;
@@ -401,7 +403,23 @@ static void test_crash_report()
   BTRmtStop();
   BTRmtStart();
   CHECK(lastcrash.count == 2 && lastcrash.pc == 0x1234, "crash record not picked up");
+
+  // After a crash the hub must not connect gloves for a while (so the GUI can read the report)
+  CHECK(scanheld, "after a crash: glove connections should be on hold");
+  slots[HUB_RIGHT].conn = nullptr;
+  test_now_ms += 1000;
+  BTRmtExecute();
+  CHECK(scanheld && !isscanning, "hold must last %d ms", HUB_HOLD_AFTER_FAULT_MS);
+  test_now_ms += HUB_HOLD_AFTER_FAULT_MS;
+  BTRmtExecute();
+  CHECK(!scanheld && isscanning, "scanning must resume after the hold");
+
+  // Normal start (no crash record): no hold
+  memset(&hub_crashrec, 0, sizeof(hub_crashrec));
   lastcrash = HubCrashRecord{};
+  BTRmtStop();
+  BTRmtStart();
+  CHECK(!scanheld && isscanning, "normal start: should scan straight away");
 }
 
 int main()

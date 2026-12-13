@@ -68,6 +68,7 @@ enum { BT_GATT_DISCOVER_PRIMARY = 0, BT_GATT_DISCOVER_DESCRIPTOR = 3 };
 #define BT_ATT_LAST_ATTRIBUTE_HANDLE 0xffff
 struct bt_le_scan_param { uint8_t type; uint32_t options; uint16_t interval, window; };
 #define BT_LE_SCAN_TYPE_ACTIVE 1
+#define BT_LE_SCAN_TYPE_PASSIVE 0
 #define BT_LE_SCAN_OPT_NONE 0
 #define BT_GAP_SCAN_FAST_INTERVAL 0x60
 #define BT_GAP_SCAN_FAST_WINDOW 0x30
