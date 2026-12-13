@@ -431,11 +431,18 @@ static bool hubparamrequested(struct bt_conn *conn, struct bt_le_conn_param *par
   return false;
 }
 
+static void hubphyupdated(struct bt_conn *conn, struct bt_conn_le_phy_info *param)
+{
+  GloveSlot *s = slotForConn(conn);
+  auto name = [](uint8_t p) { return p == 1 ? "1M" : p == 2 ? "2M" : p == 4 ? "Coded" : "?"; };
+  LOG_INF("%s glove radio mode: %s", s ? s->name : "?", name(param->tx_phy));
+}
+
 static struct bt_conn_cb hubconn_callbacks = {.connected = hubconnected,
                                               .disconnected = hubdisconnected,
                                               .le_param_req = hubparamrequested,
                                               .le_param_updated = leparamupdated,
-                                              .le_phy_updated = lephyupdated};
+                                              .le_phy_updated = hubphyupdated};
 
 // ---- Crash report ------------------------------------------------------------------------------
 // On a crash, hub_fatal.c resets the hub (so PPM can't keep sending the last throttle) and leaves
