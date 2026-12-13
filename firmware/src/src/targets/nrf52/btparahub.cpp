@@ -125,9 +125,13 @@ static struct bt_le_scan_param scnparams = {
     .window = BT_GAP_SCAN_FAST_WINDOW,
 };
 
-// 7.5 ms connection interval, no latency, 1 s link timeout (same as stock Receive mode)
+// Connection interval 20 ms (16 x 1.25 ms), no latency, 1 s link timeout.
+// Stock Receive mode uses 12.5 ms for its one link. With two links plus connecting, that schedule
+// was too crowded for the Zephyr 2.7 controller (assert in lll.c:658 when opening the 2nd link).
+// The gloves send every 12.5 ms; at 20 ms each connection event carries 1-2 packets.
+#define HUB_CONN_INTERVAL 16
 static struct bt_le_conn_param *hubconparms =
-    BT_LE_CONN_PARAM(BT_MIN_CONN_INTER_MASTER, BT_MAX_CONN_INTER_MASTER, 0, BT_CONN_LOST_TIME);
+    BT_LE_CONN_PARAM(HUB_CONN_INTERVAL, HUB_CONN_INTERVAL, 0, BT_CONN_LOST_TIME);
 
 static void start_scan_if_needed();
 
@@ -328,8 +332,8 @@ static void device_found(const bt_addr_le_t *addr, int8_t rssi, uint8_t type,
 
   struct bt_conn_le_create_param createparm = {
       .options = (BT_CONN_LE_OPT_NONE),
-      .interval = (0x0060),
-      .window = (0x0060),
+      .interval = (0x0060),  // 60 ms
+      .window = (0x0030),    // Listen half the time: leaves room for the first glove's link
       .interval_coded = 0,
       .window_coded = 0,
       .timeout = 0,
