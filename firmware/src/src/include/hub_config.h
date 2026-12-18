@@ -57,7 +57,7 @@ static constexpr HubMapEntry HUB_MAP[] = {
     // glove      src out  failsafe throttle
     {HUB_RIGHT,   1,  1,   1500,    false},  // TR1 elevator  <- right hand pitch
     {HUB_RIGHT,   4,  4,   1500,    false},  // TR4 rudder    <- right hand roll
-    {HUB_LEFT,    1,  5,   1000,    true},   // TR5 throttle  <- left hand pitch (1000 = motor off)
+    {HUB_LEFT,    1,  2,   1000,    true},   // TR2 throttle  <- left hand pitch (1000 = motor off)
 };
 
 #define HUB_UNUSED_CH_US 1500

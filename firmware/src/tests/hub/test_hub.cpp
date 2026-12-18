@@ -182,14 +182,14 @@ static void test_two_gloves_interleaved()
 // The channel table: R pitch -> 1, R roll -> 4, L pitch -> 5, others centre
 static void test_mapping()
 {
-  printf("mapping: right pitch->TR1, right roll->TR4, left pitch->TR5\n");
+  printf("mapping: right pitch->TR1, right roll->TR4, left pitch->TR2\n");
   resetAll();
   connectGlove(slots[HUB_LEFT], gL);
   connectGlove(slots[HUB_RIGHT], gR);
   gL.chan_vals[0] = 1500;  // left hand flat -> arms throttle
   gL.send(slots[HUB_LEFT]);
   gR.send(slots[HUB_RIGHT]);
-  out(5);
+  out(2);
   gR.chan_vals[0] = 1700;  // right pitch
   gR.chan_vals[1] = 1111;  // right yaw (unused)
   gR.chan_vals[3] = 1300;  // right roll
@@ -199,8 +199,8 @@ static void test_mapping()
   gR.send(slots[HUB_RIGHT]);
   CHECK(out(1) == 1700, "TR1 = %d, want 1700 (right pitch)", out(1));
   CHECK(out(4) == 1300, "TR4 = %d, want 1300 (right roll)", out(4));
-  CHECK(out(5) == 1800, "TR5 = %d, want 1800 (left pitch)", out(5));
-  for (int c : {2, 3, 6, 7, 8}) CHECK(out(c) == 1500, "TR%d = %d, want 1500 (unused)", c, out(c));
+  CHECK(out(2) == 1800, "TR2 = %d, want 1800 (left pitch)", out(2));
+  for (int c : {3, 5, 6, 7, 8}) CHECK(out(c) == 1500, "TR%d = %d, want 1500 (unused)", c, out(c));
   for (int c = 1; c <= 8; c++) CHECK(out(c) != 0, "TR%d is 0 (would let other inputs through)", c);
 }
 
@@ -210,27 +210,27 @@ static void test_failsafe()
   resetAll();
   // Nothing connected at all
   CHECK(out(1) == 1500 && out(4) == 1500, "no gloves: TR1/TR4 = %d/%d, want 1500", out(1), out(4));
-  CHECK(out(5) == 1000, "no gloves: TR5 = %d, want 1000 (motor off)", out(5));
+  CHECK(out(2) == 1000, "no gloves: TR2 = %d, want 1000 (motor off)", out(2));
 
   connectGlove(slots[HUB_LEFT], gL);
   connectGlove(slots[HUB_RIGHT], gR);
   gL.chan_vals[0] = 1500;
   gL.send(slots[HUB_LEFT]);
-  out(5);  // arm
+  out(2);  // arm
   gL.chan_vals[0] = 1900;
   gR.chan_vals[0] = 1800;
   gR.chan_vals[3] = 1200;
   gL.send(slots[HUB_LEFT]);
   gR.send(slots[HUB_RIGHT]);
-  CHECK(out(5) == 1900, "throttle running: TR5 = %d, want 1900", out(5));
+  CHECK(out(2) == 1900, "throttle running: TR2 = %d, want 1900", out(2));
 
   // Left glove goes silent; right keeps sending
   test_now_ms += HUB_GLOVE_TIMEOUT_MS;
   gR.send(slots[HUB_RIGHT]);
-  CHECK(out(5) == 1900, "at exactly the timeout TR5 = %d, want still 1900", out(5));
+  CHECK(out(2) == 1900, "at exactly the timeout TR2 = %d, want still 1900", out(2));
   test_now_ms += 1;
   gR.send(slots[HUB_RIGHT]);
-  CHECK(out(5) == 1000, "left silent > timeout: TR5 = %d, want 1000", out(5));
+  CHECK(out(2) == 1000, "left silent > timeout: TR2 = %d, want 1000", out(2));
   CHECK(out(1) == 1800 && out(4) == 1200, "right unaffected: TR1/TR4 = %d/%d", out(1), out(4));
 
   // Right glove disconnects -> immediately centred
@@ -249,25 +249,25 @@ static void test_rearm()
   connectGlove(slots[HUB_LEFT], gL);
   gL.chan_vals[0] = 1800;  // hand tilted when the glove connects
   gL.send(slots[HUB_LEFT]);
-  CHECK(out(5) == 1000, "connected with tilted hand: TR5 = %d, want 1000 (not armed)", out(5));
+  CHECK(out(2) == 1000, "connected with tilted hand: TR2 = %d, want 1000 (not armed)", out(2));
   gL.chan_vals[0] = 1600;
   gL.send(slots[HUB_LEFT]);
-  CHECK(out(5) == 1000, "still above re-arm level: TR5 = %d, want 1000", out(5));
+  CHECK(out(2) == 1000, "still above re-arm level: TR2 = %d, want 1000", out(2));
   gL.chan_vals[0] = 1520;  // flat
   gL.send(slots[HUB_LEFT]);
-  CHECK(out(5) == 1520, "hand flat: TR5 = %d, want 1520 (armed)", out(5));
+  CHECK(out(2) == 1520, "hand flat: TR2 = %d, want 1520 (armed)", out(2));
   gL.chan_vals[0] = 1900;
   gL.send(slots[HUB_LEFT]);
-  CHECK(out(5) == 1900, "armed, throttle up: TR5 = %d, want 1900", out(5));
+  CHECK(out(2) == 1900, "armed, throttle up: TR2 = %d, want 1900", out(2));
 
   // Dropout and back with the hand still tilted -> must re-arm again
   test_now_ms += HUB_GLOVE_TIMEOUT_MS + 50;
-  CHECK(out(5) == 1000, "dropout: TR5 = %d, want 1000", out(5));
+  CHECK(out(2) == 1000, "dropout: TR2 = %d, want 1000", out(2));
   gL.send(slots[HUB_LEFT]);
-  CHECK(out(5) == 1000, "back with tilted hand: TR5 = %d, want 1000 until flat", out(5));
+  CHECK(out(2) == 1000, "back with tilted hand: TR2 = %d, want 1000 until flat", out(2));
   gL.chan_vals[0] = 1450;
   gL.send(slots[HUB_LEFT]);
-  CHECK(out(5) == 1450, "flat again: TR5 = %d, want 1450", out(5));
+  CHECK(out(2) == 1450, "flat again: TR2 = %d, want 1450", out(2));
 }
 
 static void test_led()

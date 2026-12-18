@@ -18,8 +18,8 @@ RIGHT glove "glove 2"  E6:28:CC:13:35:BE  (stock HeadTracker v2.21) --BLE--/
 | Hub output | Source | When that glove is lost |
 |---|---|---|
 | CH1 (TR1) elevator | RIGHT glove ch1 (hand pitch) | 1500 (centre) |
+| CH2 (TR2) throttle | LEFT glove ch1 (hand pitch) | 1000 (motor off) |
 | CH4 (TR4) rudder | RIGHT glove ch4 (hand roll) | 1500 (centre) |
-| CH5 (TR5) throttle | LEFT glove ch1 (hand pitch) | 1000 (motor off) |
 | all other channels | none | 1500 |
 
 - **Lost glove:** a glove counts as lost after **150 ms** without a valid packet (`HUB_GLOVE_TIMEOUT_MS`).
@@ -83,7 +83,7 @@ Any board, any time: *Firmware → Upload Firmware* → *Github - Stable* → pi
 - **Trainer mode: Master/Jack.** This also stops the X10S's own Bluetooth from grabbing a glove.
 - **Elevator:** mix source TR1. Unchanged.
 - **Rudder:** mix source TR4. Unchanged.
-- **Throttle:** change the mix source **TR1 → TR5**. Keep weight 110, offset −100, Replace, SF.
+- **Throttle:** change the mix source **TR1 → TR2**. Keep weight 110, offset −100, Replace, SF.
   - With that mix, centre (0 %) **and** −100 % are both motor off. That covers two cases:
     - a lost glove (the hub sends −100 %);
     - a dead or unplugged hub (the radio falls back to centre when the trainer signal disappears; **bench test 3c checks this**).
@@ -96,27 +96,27 @@ Any board, any time: *Firmware → Upload Firmware* → *Github - Stable* → pi
 
 0. **Hub alone, no gloves on:**
    - The blue LED is off.
-   - TR1 and TR4 are at 0 %, TR5 at −100 %.
+   - TR1 and TR4 are at 0 %, TR2 at −100 %.
    - The hub's GUI log shows `Hub: LEFT --, RIGHT --` every 2 s.
 1. **Each glove alone** (the other glove off):
    - RIGHT (glove 2) only:
      - Pitching the hand moves only TR1.
      - Rolling the hand moves only TR4.
-     - TR5 stays at −100 %.
+     - TR2 stays at −100 %.
      - The LED blinks.
      - Check that elevator and rudder move the right way.
    - LEFT (glove 1) only:
-     - Pitching the hand moves only TR5.
+     - Pitching the hand moves only TR2.
      - TR1 and TR4 stay at 0 %.
      - Flat hand = motor off; tilting the "on" way raises throttle. If it's the wrong way, set `HUB_THROTTLE_INVERT 1`.
      - Tilting the "off" way must keep the motor off.
 2. **Both gloves together:** move each axis on its own.
-   - Left pitch moves only TR5.
+   - Left pitch moves only TR2.
    - Right roll moves only TR4.
    - Right pitch moves only TR1.
    - The LED is solid blue.
 3. **Failsafe** (with some throttle held on the left hand):
-   - a. Switch the LEFT glove off. TR5 drops to −100 % at once and the motor stops. Switch it back on with the hand tilted: the motor stays off until you flatten your hand.
+   - a. Switch the LEFT glove off. TR2 drops to −100 % at once and the motor stops. Switch it back on with the hand tilted: the motor stays off until you flatten your hand.
    - b. Switch the RIGHT glove off. TR1 and TR4 go to 0 %. Throttle is unaffected, and the motor keeps running if the left glove is still on.
    - c. Unplug the hub, or switch it off. **Watch what the X10S does: the motor must stay or go off.** If it doesn't, stop and tell me before flying.
 4. **Range and lag:**
